@@ -7,12 +7,12 @@ Safety design (all enforced server side):
   * Prompts go ONLY to an allow-listed host (default api.groq.com). Any other host makes the server refuse to start.
   * One run at a time. Rounds capped (MAX_ROUNDS, default 2). Supply must be one of a fixed list.
   * A hard request budget per day (DAILY_REQUEST_CAP). The counter wraps the client, so it counts real requests exactly.
-  * Optional access code (LIVE_ACCESS_CODE) so only people you give it to can start a run.
+  * No access code: anyone with the public URL can start runs, bounded by the server and provider budgets.
   * Pacing between requests (PACE_SECONDS) to stay under a provider's tokens-per-minute limit.
   * Output is labelled: AI agents under an assumed supply, not a forecast; replaced replies are counted and flagged.
-Env: HOSTED_API_KEY, HOSTED_MODEL, [HOSTED_BASE_URL], [LIVE_ACCESS_CODE], [DAILY_REQUEST_CAP], [MAX_ROUNDS], [PACE_SECONDS], [PORT]
+Env: HOSTED_API_KEY, HOSTED_MODEL, [HOSTED_BASE_URL], [DAILY_REQUEST_CAP], [MAX_ROUNDS], [PACE_SECONDS], [PORT]
 """
-import hmac, json, os, threading, time, datetime, html
+import json, os, threading, time, datetime, html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -143,15 +143,14 @@ def make_real_client(base_url, key):
     return OpenAI(base_url=base_url, api_key=key, max_retries=2, timeout=60)
 
 class App:
-    def __init__(self, client, model, access_code=None, cap=200, max_rounds=2, pace=20.0, token_cap=None, budget_path=None, est_tokens_per_request=3000):
-        self.client, self.model, self.code = client, model, access_code
+    def __init__(self, client, model, cap=200, max_rounds=2, pace=20.0, token_cap=None, budget_path=None, est_tokens_per_request=3000):
+        self.client, self.model = client, model
         self.budget, self.max_rounds, self.pace = Budget(cap, token_cap, budget_path), max_rounds, pace
         self.est_tpr = est_tokens_per_request   # rough guess used only to refuse a run up front
         self.lock = threading.Lock()
         self.state = {"status": "idle"}
 
-    def start(self, code, rounds, supply):
-        if self.code and not hmac.compare_digest(str(code or ''), self.code): return 403, {"error": "access code needed"}
+    def start(self, rounds, supply):
         try: rounds = int(rounds); supply = float(supply)
         except Exception: return 400, {"error": "bad input"}
         if not (1 <= rounds <= self.max_rounds) or supply not in SUPPLIES:
@@ -198,10 +197,10 @@ table{border-collapse:collapse;width:100%;table-layout:fixed}td,th{border-bottom
 <p class=w>13 AI agents negotiate under an <b>assumed</b> water supply. This shows how the AI agents behave under that assumption. It is not a forecast and not what real parties would do. Agent limits are code values, not verified legal limits.</p>
 <p>Supply (million acre-feet, assumed): <select id=s><option>9.0<option selected>11.0<option>13.0</select>
 Rounds: <select id=r><option>1<option selected>2</select>
-<input id=c placeholder="access code" type=password> <button onclick=go()>Run</button></p>
+<button onclick=go()>Run</button></p>
 <p id=m>Idle.</p><p id=e role=alert style='color:#b00020;font-weight:bold'></p><div id=o></div><p style='font-size:13px'>Keep this tab open while a run is going: the free host sleeps after 15 minutes without visits, which would stop the run early.</p><p style='font-size:13px'>Flags: <b>replaced</b> = the model reply was unusable and the code substituted a value, so it is not model output. <b>capped</b> = the ask was above the agent's code ceiling and was cut to it.</p>
 <script>
-async function go(){let b=JSON.stringify({code:c.value,rounds:r.value,supply:s.value});
+async function go(){let b=JSON.stringify({rounds:r.value,supply:s.value});
  e.textContent='';
  try{let x=await fetch('/run',{method:'POST',body:b});let j=await x.json().catch(()=>({}));
  if(!x.ok){e.textContent='Not started: '+(j.error||('server returned '+x.status));return}
@@ -234,18 +233,16 @@ def make_handler(app):
             n = min(int(self.headers.get("Content-Length") or 0), 2000)
             try: d = json.loads(self.rfile.read(n) or b"{}")
             except Exception: return self._send(400, {"error": "bad json"})
-            code, body = app.start(d.get("code"), d.get("rounds"), d.get("supply"))
+            code, body = app.start(d.get("rounds"), d.get("supply"))
             self._send(code, body)
     return H
 
 def main():
-    if not os.getenv("LIVE_ACCESS_CODE") and os.getenv("ALLOW_NO_CODE") != "1":
-        raise SystemExit("Refusing to start without LIVE_ACCESS_CODE. (Set ALLOW_NO_CODE=1 only for a private local run.)")
     base = os.getenv("HOSTED_BASE_URL", "https://api.groq.com/openai/v1")
     client = make_real_client(base, os.getenv("HOSTED_API_KEY"))
     model = os.getenv("HOSTED_MODEL")
     if not model: raise SystemExit("HOSTED_MODEL is not set.")
-    app = App(client, model, os.getenv("LIVE_ACCESS_CODE"), int(os.getenv("DAILY_REQUEST_CAP", "200")),
+    app = App(client, model, int(os.getenv("DAILY_REQUEST_CAP", "200")),
               int(os.getenv("MAX_ROUNDS", "2")), float(os.getenv("PACE_SECONDS", "20")),
               int(os.environ["DAILY_TOKEN_CAP"]) if os.getenv("DAILY_TOKEN_CAP") else None, os.getenv("BUDGET_FILE"))
     ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "8080"))), make_handler(app)).serve_forever()
